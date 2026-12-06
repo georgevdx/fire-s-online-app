@@ -242,6 +242,13 @@
     const projects = window.getProjects();
     const index = projects.findIndex(project => project.id === window.currentProjectId);
     if (index === -1 || projects[index].completedAt) return;
+    if (!completion.total) return;
+    if (
+      typeof window.fireSInspectionLockedFinal === 'function' &&
+      window.fireSInspectionLockedFinal(projects[index])
+    ) {
+      return;
+    }
 
     projects[index] = {
       ...projects[index],
@@ -275,7 +282,9 @@
       const originalFinishInspection = window.finishInspection;
       const wrappedFinishInspection = function () {
         const completion = getDomCompletion();
-        if (!completion.complete) {
+        const savedRecord = currentProjectRecord();
+        const savedComplete = getProjectCompletion(savedRecord).complete;
+        if (!completion.complete && !savedComplete) {
           const saved = typeof window.saveProject === 'function'
             ? window.saveProject({
                 notify: 'draft',
