@@ -352,6 +352,7 @@ declare
 begin
   perform set_config('fire_s.entitlement_write', 'on', true);
   begin
+    perform public.fire_s_undo_unsolicited_reopen(p_company_id);
     perform public.fire_s_reopen_paid_checkout(p_company_id);
   exception when others then
     null;
