@@ -85,6 +85,28 @@ assert.strictEqual(
   false
 );
 
+const screenOrder = [];
+answerSandbox.document.querySelectorAll = function (selector) {
+  if (selector !== '.answer-select') return [];
+  return screenOrder;
+};
+function blankSelect(id) {
+  return {
+    id: id,
+    value: '',
+    dataset: {},
+    closest() { return null; }
+  };
+}
+const firstOnScreen = blankSelect('check_5');
+const laterQuestion = blankSelect('check_0');
+screenOrder.push(firstOnScreen, laterQuestion);
+answerSandbox.applySavedInspectionAnswers({
+  answers: [{ itemIndex: 0, answer: 'Yes', note: 'Hose reel checked' }]
+});
+assert.strictEqual(firstOnScreen.value, 'Yes');
+assert.strictEqual(laterQuestion.value, '');
+
 const cloudStart = app.indexOf('function fireSCloudRowInspectionId');
 const cloudEnd = app.indexOf('function fireSIsLocalProfileFallback');
 const queued = [];
@@ -156,5 +178,30 @@ assert.strictEqual(queued.join('|'), 'fresh');
 
 const emptyKept = cloudSandbox.forgetPremisesRemovedFromCloud(local, []);
 assert.strictEqual(emptyKept.length, local.length, 'an empty cloud reply must not wipe the phone');
+
+const gone = {
+  id: 'gone',
+  companyId: 'co-1',
+  deletedAt: '2026-11-01T00:00:00.000Z',
+  syncPending: true,
+  syncedAt: '2026-10-01T00:00:00.000Z'
+};
+const keptGone = cloudSandbox.forgetPremisesRemovedFromCloud([gone, local[2]], cloudRows);
+assert.strictEqual(keptGone.map(project => project.id).join('|'), 'today');
+assert.ok(removedFromQueue.indexOf('gone') !== -1);
+
+assert.ok(
+  /querySelectorAll\('\.answer-select'\)/.test(app) &&
+    /expandAllSections\(\)/.test(app.slice(
+      app.indexOf('function applyFollowUpFindingMode'),
+      app.indexOf('function updateHomeAccessCards')
+    )),
+  'Toets: Review must fill the on-screen questions and leave them open'
+);
+assert.ok(
+  /function fireSCloudListOmitsPremises\(/.test(app) &&
+    /mergedMap\.set\(cloudProject\.id, cloudProject\)/.test(app),
+  'Toets: a cloud delete must replace the copy still stored on the phone'
+);
 
 console.log('review-resume-and-cloud-delete.test.js: ok');

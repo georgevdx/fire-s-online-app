@@ -10,14 +10,14 @@
     (function fireSDropStuckToetsCache() {
       try {
         var WANT = '1.3.130-toets';
-        var FLAG = 'fireS.toetsCacheDrop.1-3-130';
+        var FLAG = 'fireS.toetsCacheDrop.1-3-130-flow';
         var here = String(location.href || '');
         var onFresh = /[?&]toets=130(?:&|$)/.test(here);
         if (localStorage.getItem(FLAG) === WANT && onFresh) return;
         function goFresh() {
           try {
-            if (sessionStorage.getItem('fireS.toetsFresh.130') === '1' && onFresh) return;
-            sessionStorage.setItem('fireS.toetsFresh.130', '1');
+            if (sessionStorage.getItem('fireS.toetsFresh.130flow') === '1' && onFresh) return;
+            sessionStorage.setItem('fireS.toetsFresh.130flow', '1');
           } catch (_) {}
           if (!onFresh) {
             try {
@@ -2108,8 +2108,8 @@
   <script src="action-register-hard-fix.js?v=105-3-action-register-hard-fix"></script>
   <script src="new-inspection-flow.js?v=106-1-hide-during-fill"></script>
   <script src="fire-s-service-requests.js?v=1-2-archive"></script>
-  <script src="app.js?v=1-3-130-toets-photo-count"></script>
-  <script src="inspection-lifecycle-engine.js?v=1-2-save-notice"></script>
+  <script src="app.js?v=1-3-130-toets-flow"></script>
+  <script src="inspection-lifecycle-engine.js?v=1-3-130-toets-flow"></script>
   <script src="inspector-v4.js?v=4-10-open-card"></script>
   <script src="fire-s-clean-home-roles.js?v=2-55-calm"></script>
   <script src="fire-s-owner-lists.js?v=1-3-130-toets-book"></script>

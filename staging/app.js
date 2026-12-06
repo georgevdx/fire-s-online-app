@@ -861,23 +861,43 @@ function applySavedInspectionAnswers(project) {
   const answers = Array.isArray(project.answers)
     ? project.answers
     : (Array.isArray(project.inspectionAnswers) ? project.inspectionAnswers : []);
+  const fields = typeof document.querySelectorAll === 'function'
+    ? Array.from(document.querySelectorAll('.answer-select') || [])
+    : [];
   answers.forEach(item => {
     if (!item || item.itemIndex == null) return;
-    const field = document.getElementById(`check_${item.itemIndex}`);
-    if (field) {
-      field.value = item.answer || '';
-      field.dataset.assessment = normaliseProfessionalAssessment(item.assessment, item.answer);
-    }
-    const noteField = document.getElementById(`note_${item.itemIndex}`);
+    const index = Number(item.itemIndex);
+    const checklistIndex = Number(item.checklistIndex);
+    const byChecklist = Number.isFinite(checklistIndex)
+      ? document.getElementById(`check_${checklistIndex}`)
+      : null;
+    const byOrder = Number.isFinite(index) ? fields[index] : null;
+    const byId = Number.isFinite(index)
+      ? document.getElementById(`check_${index}`)
+      : null;
+    // Saved answers were stored in on-screen order. Putting them back on
+    // check_0, check_1, ... left the questions the inspector actually
+    // answered blank, because those rows use a different index.
+    const field = byOrder || byChecklist || byId;
+    if (!field) return;
+    const answerValue = item.answer || '';
+    field.value = answerValue;
+    const assessment = normaliseProfessionalAssessment(item.assessment, answerValue);
+    field.dataset.assessment = assessment;
+    const row = typeof field.closest === 'function'
+      ? field.closest('.checklist-row')
+      : null;
+    const noteField = (row && typeof row.querySelector === 'function' && row.querySelector('.note-input'))
+      || document.getElementById(`note_${String(field.id || '').replace(/^check_/, '')}`)
+      || document.getElementById(`note_${index}`);
     if (noteField) noteField.value = item.note || '';
-    const expiryField = document.querySelector(`.expiry-date[data-index="${item.itemIndex}"]`);
+    const expiryField = (row && typeof row.querySelector === 'function' && row.querySelector('.expiry-date'))
+      || document.querySelector(`.expiry-date[data-index="${String(field.id || '').replace(/^check_/, '')}"]`)
+      || document.querySelector(`.expiry-date[data-index="${index}"]`);
     if (expiryField) expiryField.value = item.expiryDate || '';
-    if (field && typeof setProfessionalAssessment === 'function') {
-      setProfessionalAssessment(
-        item.itemIndex,
-        normaliseProfessionalAssessment(field.dataset.assessment, field.value),
-        { skipAutoSave: true }
-      );
+    const idIndex = Number(String(field.id || '').replace(/^check_/, ''));
+    if (typeof setProfessionalAssessment === 'function' && Number.isFinite(idIndex)) {
+      setProfessionalAssessment(idIndex, assessment, { skipAutoSave: true });
     }
   });
 }
@@ -1122,16 +1142,23 @@ function autoSaveProject() {
     getActiveTemplateChecklist() || [];
 
   document.querySelectorAll('.answer-select').forEach((field, index) => {
-    const noteField = document.getElementById(`note_${index}`);
-    const expiryField =
-      document.querySelector(`.expiry-date[data-index="${index}"]`); 
+    const row = typeof field.closest === 'function' ? field.closest('.checklist-row') : null;
+    const idIndex = Number(String(field.id || '').replace(/^check_/, ''));
+    const checklistIndex = Number.isFinite(idIndex) ? idIndex : index;
+    const noteField = row && row.querySelector
+      ? row.querySelector('.note-input')
+      : document.getElementById(`note_${checklistIndex}`);
+    const expiryField = row && row.querySelector
+      ? row.querySelector('.expiry-date')
+      : document.querySelector(`.expiry-date[data-index="${checklistIndex}"]`);
 
     answers.push({
       itemIndex: index,
+      checklistIndex,
 
       itemNumber:
-        selectedChecklist[index]?.["Item Number"] ||
-        String(index + 1),
+        selectedChecklist[checklistIndex]?.["Item Number"] ||
+        String(checklistIndex + 1),
 
       answer: field.value,
 
@@ -1700,7 +1727,9 @@ function fireSCycleFinalisedInHistory(project) {
     const itemNumber = String(
       item?.inspectionNumber || item?.sourceInspectionNumber || ''
     ).trim();
-    return itemNumber === number && Boolean(item?.completedAt || item?.archivedAt);
+    return itemNumber === number && Boolean(
+      item?.completedAt || item?.archivedAt || item?.inspectionFinalisedAt
+    );
   });
 }
 
@@ -5062,6 +5091,7 @@ function retainDeviceInspections(incoming, snapshotProjects) {
     if (!project || !project.id) return;
     const id = String(project.id);
     if (typeof isProjectDeleted === 'function' && isProjectDeleted(id)) return;
+    if (typeof fireSCloudListOmitsPremises === 'function' && fireSCloudListOmitsPremises(project)) return;
     const existing = byId.get(id);
     if (!existing) {
       byId.set(id, project);
@@ -5176,10 +5206,11 @@ function mergeCloudRowsIntoProjects(localProjects, cloudRows) {
     if (localDeleted && !cloudDeleted) {
       return;
     }
+    // A delete on the laptop or in the database wins over a newer copy
+    // still sitting on this phone. Otherwise the phone shows premises
+    // that were already removed, and a later upload puts them back.
     if (cloudDeleted) {
-      if (!localProject || localDeleted || cloudTime >= localTime) {
-        mergedMap.set(cloudProject.id, cloudProject);
-      }
+      mergedMap.set(cloudProject.id, cloudProject);
       return;
     }
     if (localHidden && !cloudHidden && !(cloudTime > localTime)) {
@@ -5540,6 +5571,13 @@ async function safeDownloadNewerCloudInspections(options) {
         return;
       }
       fireSStopCloudPullWait();
+      if (authoritativeCompanyIds && authoritativeCompanyIds.length) {
+        mergedProjects = forgetPremisesRemovedFromCloud(
+          mergedProjects,
+          authoritativeCompanyIds.map(id => ({ id: id }))
+        );
+        localProjects = mergedProjects;
+      }
       if (mergedProjects.length) {
         try { setProjects(mergedProjects); } catch (_) {}
       }
@@ -5567,9 +5605,11 @@ async function safeDownloadNewerCloudInspections(options) {
           mergedProjects,
           authoritativeCompanyIds
         );
+        localProjects = mergedProjects;
         try { setProjects(mergedProjects); } catch (_) {}
       } else if (!incomplete && Array.isArray(data) && data.length) {
         mergedProjects = forgetPremisesRemovedFromCloud(mergedProjects, data);
+        localProjects = mergedProjects;
         try { setProjects(mergedProjects); } catch (_) {}
       } else if (!incomplete && Array.isArray(data)) {
         try { fireSRememberCloudInventory(data); } catch (_) {}
@@ -8205,6 +8245,19 @@ function fireSDropPremisesOutsideCompanyList(projects, ids) {
   return kept;
 }
 
+function fireSCloudListOmitsPremises(project) {
+  if (!project || !project.id) return false;
+  const inventory = fireSReadCloudInventory();
+  if (!inventory || inventory.complete !== true || !inventory.ids || !inventory.ids.length) {
+    return false;
+  }
+  const id = String(project.id);
+  if (inventory.ids.indexOf(id) !== -1) return false;
+  if (fireSIsUnsyncedNewPremises(project, inventory, true)) return false;
+  if (!inventory.previousAt && project.syncPending === true && !project.syncedAt) return false;
+  return true;
+}
+
 function fireSLimitToCloudInventory(projects) {
   const list = Array.isArray(projects) ? projects : [];
   const inventory = fireSReadCloudInventory();
@@ -8237,8 +8290,7 @@ function forgetPremisesRemovedFromCloud(projects, cloudRows) {
     const id = String(project.id);
     const keep =
       cloudIds.has(id) ||
-      fireSIsUnsyncedNewPremises(project, previous, false) ||
-      (typeof fireSIsDeletedPremises === 'function' && fireSIsDeletedPremises(project));
+      fireSIsUnsyncedNewPremises(project, previous, false);
     if (keep) {
       kept.push(project);
       return;
@@ -8720,6 +8772,8 @@ async function fetchCompanyInspectionsFromCloud(userId, columns, onChunk, onComp
     inventory = openInv.error && filteredCount ? filteredInv : openInv;
     if (inventory === filteredInv) inventoryMode = 'filtered';
   }
+
+  publishCompanyIds(inventory);
 
   const expectedTotal =
     Math.max(filteredCount, openCount, inventoryCount(inventory)) || null;
@@ -12096,11 +12150,9 @@ function applyFollowUpFindingMode(project) {
       tab.style.display = '';
     });
 
-  document
-    .querySelectorAll('.section-group')
-    .forEach(section => {
-      section.classList.add('hidden');
-    });
+  if (typeof expandAllSections === 'function') {
+    expandAllSections();
+  }
 }
 
 function updateHomeAccessCards() {
@@ -17124,7 +17176,20 @@ function archiveCurrentInspectionCycle(project, archiveReason = 'cycle_start') {
     });
 
   if (alreadyArchived) {
-    return existingHistory;
+    const finishedAt = project.completedAt || project.inspectionFinalisedAt || '';
+    if (!finishedAt) return existingHistory;
+    return existingHistory.map(item => {
+      const itemKey = String(
+        item.inspectionNumber || item.sourceInspectionNumber || ''
+      );
+      if (!inspectionKey || itemKey !== String(inspectionKey)) return item;
+      return {
+        ...item,
+        completedAt: item.completedAt || project.completedAt || finishedAt,
+        archivedAt: item.archivedAt || new Date().toISOString(),
+        inspectionFinalisedAt: item.inspectionFinalisedAt || project.inspectionFinalisedAt || finishedAt
+      };
+    });
   }
 
   const previousInspectionSnapshot = {
@@ -18223,6 +18288,7 @@ if (ENABLE_GUIDED_INSPECTION_WORKFLOW) {
 
 setTimeout(() => {
   applyFollowUpFindingMode(project);
+  applySavedInspectionAnswers(project);
 }, 120);
 
 prepareInspectionArchiveButton(project);
@@ -18963,17 +19029,24 @@ const finalComments = getEl('finalComments').value.trim();
   const answers = [];
 
   document.querySelectorAll('.answer-select').forEach((field, index) => {
-    const noteField = document.getElementById(`note_${index}`);
-    const expiryField =
-    document.querySelector(`.expiry-date[data-index="${index}"]`);
+    const row = typeof field.closest === 'function' ? field.closest('.checklist-row') : null;
+    const idIndex = Number(String(field.id || '').replace(/^check_/, ''));
+    const checklistIndex = Number.isFinite(idIndex) ? idIndex : index;
+    const noteField = row && row.querySelector
+      ? row.querySelector('.note-input')
+      : document.getElementById(`note_${checklistIndex}`);
+    const expiryField = row && row.querySelector
+      ? row.querySelector('.expiry-date')
+      : document.querySelector(`.expiry-date[data-index="${checklistIndex}"]`);
     const selectedChecklist = getActiveTemplateChecklist() || [];
 
     answers.push({
       itemIndex: index,
+      checklistIndex,
 
       itemNumber:
-        selectedChecklist[index]?.["Item Number"] ||
-        String(index + 1),
+        selectedChecklist[checklistIndex]?.["Item Number"] ||
+        String(checklistIndex + 1),
 
       answer: field.value,
 
@@ -28467,19 +28540,41 @@ function fireSFilterToCloudBuildings(list) {
   const unique = fireSUniqueCurrentBuildings(list);
   let filter = null;
   try { filter = window.__fireSCloudBuildingFilter; } catch (_) {}
-  if (!filter || filter.ready !== true) return unique;
-  const ids = filter.ids || {};
-  const keys = filter.keys || {};
+  const inventory = typeof fireSReadCloudInventory === 'function'
+    ? fireSReadCloudInventory()
+    : null;
+  const inventoryReady = !!(
+    inventory &&
+    inventory.complete === true &&
+    Array.isArray(inventory.ids) &&
+    inventory.ids.length
+  );
+  if (filter && filter.ready !== true && !inventoryReady) return unique;
+  const memoryReady = !!(filter && filter.ready === true);
+  const ids = memoryReady ? (filter.ids || {}) : {};
+  const keys = memoryReady ? (filter.keys || {}) : {};
   const hasIds = Object.keys(ids).length > 0;
   const hasKeys = Object.keys(keys).length > 0;
-  if (!hasIds && !hasKeys) return unique;
-  const matched = unique.filter(project => {
-    if (project && project.syncPending === true) return true;
-    if (hasIds && ids[String((project && project.id) || '').trim()]) return true;
+  const inventoryIds = inventory && inventory.complete === true && Array.isArray(inventory.ids)
+    ? new Set(inventory.ids.map(id => String(id)))
+    : null;
+  if (!hasIds && !hasKeys && !inventoryIds) return unique;
+  return unique.filter(project => {
+    if (!project || !project.id) return false;
+    if (typeof fireSIsDeletedPremises === 'function' && fireSIsDeletedPremises(project)) {
+      return false;
+    }
+    if (typeof fireSCloudListOmitsPremises === 'function' && fireSCloudListOmitsPremises(project)) {
+      return false;
+    }
+    const id = String(project.id).trim();
+    if (hasIds && ids[id]) return true;
+    if (inventoryIds && inventoryIds.has(id)) return true;
     const key = fireSPremisesBuildingKey(project);
-    return !!(hasKeys && key && keys[key]);
+    if (hasKeys && key && keys[key]) return true;
+    return typeof fireSIsUnsyncedNewPremises === 'function' &&
+      fireSIsUnsyncedNewPremises(project, inventory, true);
   });
-  return matched.length ? matched : unique;
 }
 
 function fireSRealCompanyName(name) {
