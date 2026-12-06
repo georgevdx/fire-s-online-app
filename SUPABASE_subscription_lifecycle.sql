@@ -373,9 +373,121 @@ begin
 end;
 $$;
 
+-- True when the last reopen used a debit whose merchant reference is not the
+-- checkout started after cancel. That charge was not a new subscription.
+create or replace function public.fire_s_reactivated_by_unsolicited_debit(p_company_id uuid)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  v_payload jsonb;
+  v_checkout_m text;
+  v_pf text;
+  v_paid_m text;
+begin
+  if p_company_id is null then
+    return false;
+  end if;
+
+  select a.payload
+    into v_payload
+    from public.fire_s_entitlement_audit a
+   where a.company_id = p_company_id
+     and a.event = 'LIFECYCLE_REACTIVATE'
+     and coalesce(a.payload->>'source', '') = 'reopen_paid_checkout'
+   order by a.created_at desc
+   limit 1;
+
+  if v_payload is null then
+    return false;
+  end if;
+
+  v_checkout_m := nullif(trim(v_payload->>'m_payment_id'), '');
+  v_pf := nullif(trim(v_payload->>'payfast_payment_id'), '');
+  if v_checkout_m is null or v_pf is null then
+    return false;
+  end if;
+
+  if exists (
+    select 1
+      from public.fire_s_payment_events paid
+     where paid.company_id = p_company_id
+       and paid.payment_status = 'COMPLETE'
+       and paid.m_payment_id = v_checkout_m
+  ) then
+    return false;
+  end if;
+
+  select nullif(trim(e.m_payment_id), '')
+    into v_paid_m
+    from public.fire_s_payment_events e
+   where e.company_id = p_company_id
+     and e.payfast_payment_id = v_pf
+     and e.payment_status = 'COMPLETE'
+   order by e.created_at desc
+   limit 1;
+
+  return v_paid_m is not null and v_paid_m is distinct from v_checkout_m;
+end;
+$$;
+
+-- Put a company back to cancelled when the last reopen was an unsolicited debit.
+create or replace function public.fire_s_undo_unsolicited_reopen(p_company_id uuid)
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = public
+as $$
+begin
+  if p_company_id is null then
+    return false;
+  end if;
+  if not public.fire_s_reactivated_by_unsolicited_debit(p_company_id) then
+    return false;
+  end if;
+
+  perform set_config('fire_s.entitlement_write', 'on', true);
+
+  update public.fire_s_company_subscriptions s
+     set status = 'cancelled',
+         cancelled_at = coalesce(s.cancelled_at, now()),
+         next_billing_at = null,
+         updated_at = now()
+   where s.company_id = p_company_id
+     and s.status is distinct from 'cancelled';
+
+  update public.companies c
+     set subscription_status = 'cancelled',
+         billing_status = 'cancelled',
+         entitlement_status = 'subscription_cancelled',
+         entitlement_updated_at = now(),
+         updated_at = now()
+   where c.id = p_company_id;
+
+  begin
+    perform public.fire_s_audit_entitlement(
+      p_company_id,
+      'ITN_RENEWAL_AFTER_CANCEL',
+      jsonb_build_object(
+        'source', 'undo_unsolicited_reopen',
+        'keep_data', true
+      )
+    );
+  exception when others then
+    null;
+  end;
+
+  return true;
+end;
+$$;
+
 -- If Subscribe was started after cancel and PayFast already reported that
--- payment COMPLETE, open the same company. Does nothing when there is no
--- such payment, so an old debit cannot reopen a cancelled company.
+-- same checkout COMPLETE, open the same company. A different debit, even
+-- for R250, is not that checkout and must not reopen a cancelled company.
 create or replace function public.fire_s_reopen_paid_checkout(p_company_id uuid)
 returns boolean
 language plpgsql
@@ -385,7 +497,6 @@ as $$
 declare
   v_sub public.fire_s_company_subscriptions%rowtype;
   v_cancel_at timestamptz;
-  v_checkout_at timestamptz;
   v_m text;
   v_paid public.fire_s_payment_events%rowtype;
   v_interval text;
@@ -422,8 +533,8 @@ begin
     return false;
   end if;
 
-  select e.m_payment_id, e.created_at
-    into v_m, v_checkout_at
+  select e.m_payment_id
+    into v_m
     from public.fire_s_payment_events e
    where e.company_id = p_company_id
      and e.event_type = 'checkout'
@@ -442,19 +553,8 @@ begin
     from public.fire_s_payment_events e
    where e.company_id = p_company_id
      and e.payment_status = 'COMPLETE'
-     and (
-       e.m_payment_id = v_m
-       or (
-         v_checkout_at is not null
-         and e.created_at >= v_checkout_at
-         and (
-           e.amount is null
-           or abs(e.amount - 250) <= 0.01
-           or abs(e.amount - 2500) <= 0.01
-         )
-       )
-     )
-   order by case when e.m_payment_id = v_m then 0 else 1 end, e.created_at desc
+     and e.m_payment_id = v_m
+   order by e.created_at desc
    limit 1;
 
   if v_paid.id is null then
@@ -778,19 +878,25 @@ begin
             v_from_status = 'payment_pending'
             and not v_fresh_checkout
           )
+          or (
+            v_from_status in ('active', 'past_due')
+            and public.fire_s_reactivated_by_unsolicited_debit(v_company)
+          )
         );
       if v_ignore_renewal then
-        if v_from_status in ('active', 'past_due') then
-          update public.fire_s_company_subscriptions s
-             set status = 'cancelled',
-                 cancelled_at = coalesce(s.cancelled_at, now()),
-                 next_billing_at = null,
-                 updated_at = now()
-           where s.id = v_sub.id;
-          v_new_status := 'cancelled';
-        else
-          v_new_status := v_from_status;
-        end if;
+        update public.fire_s_company_subscriptions s
+           set status = case
+                 when v_from_status = 'expired' then 'expired'
+                 else 'cancelled'
+               end,
+               cancelled_at = coalesce(s.cancelled_at, now()),
+               next_billing_at = null,
+               updated_at = now()
+         where s.id = v_sub.id;
+        v_new_status := case
+          when v_from_status = 'expired' then 'expired'
+          else 'cancelled'
+        end;
         v_applied := true;
         v_extended := false;
         v_audit := 'ITN_RENEWAL_AFTER_CANCEL';
@@ -1223,6 +1329,7 @@ begin
   end if;
 
   begin
+    perform public.fire_s_undo_unsolicited_reopen(v_company);
     perform public.fire_s_reopen_paid_checkout(v_company);
   exception when others then
     null;
@@ -1279,6 +1386,7 @@ declare
 begin
   perform set_config('fire_s.entitlement_write', 'on', true);
   begin
+    perform public.fire_s_undo_unsolicited_reopen(p_company_id);
     perform public.fire_s_reopen_paid_checkout(p_company_id);
   exception when others then
     null;
@@ -1355,6 +1463,16 @@ revoke all on function public.fire_s_payfast_explicit_reopen(uuid, text, uuid, t
 revoke all on function public.fire_s_payfast_explicit_reopen(uuid, text, uuid, timestamptz) from anon;
 revoke all on function public.fire_s_payfast_explicit_reopen(uuid, text, uuid, timestamptz) from authenticated;
 grant execute on function public.fire_s_payfast_explicit_reopen(uuid, text, uuid, timestamptz) to service_role;
+
+revoke all on function public.fire_s_reactivated_by_unsolicited_debit(uuid) from public;
+revoke all on function public.fire_s_reactivated_by_unsolicited_debit(uuid) from anon;
+revoke all on function public.fire_s_reactivated_by_unsolicited_debit(uuid) from authenticated;
+grant execute on function public.fire_s_reactivated_by_unsolicited_debit(uuid) to service_role;
+
+revoke all on function public.fire_s_undo_unsolicited_reopen(uuid) from public;
+revoke all on function public.fire_s_undo_unsolicited_reopen(uuid) from anon;
+revoke all on function public.fire_s_undo_unsolicited_reopen(uuid) from authenticated;
+grant execute on function public.fire_s_undo_unsolicited_reopen(uuid) to service_role;
 
 revoke all on function public.fire_s_reopen_paid_checkout(uuid) from public;
 revoke all on function public.fire_s_reopen_paid_checkout(uuid) from anon;
